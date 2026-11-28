@@ -1,7 +1,7 @@
 import base64
 import hashlib
 
-from album2phone import EXPIRY_MARGIN, album_token, links_deadline, plan
+from albumferry.phone import EXPIRY_MARGIN, album_token, links_deadline, plan
 
 
 def master(rn, name, size, created, w=4032, h=3024, clip=None):

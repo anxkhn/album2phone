@@ -1,15 +1,16 @@
 [project]
-name = "album2phone"
-version = "0.1.0"
-description = "Download an iCloud shared album in original quality, onto an Android phone over ADB or straight into Google Photos."
+name = "albumferry"
+version = "0.2.0"
+description = "Ferry an iCloud shared album in original quality straight into Google Photos (free Pixel XL backup) or onto an Android phone over ADB."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
 dependencies = ["playwright>=1.40"]
 
 [project.scripts]
-album2phone = "album2phone:main"
-album2gphotos = "album2gphotos:main"
+albumferry = "albumferry.cli:main"
+album2phone = "albumferry.phone:main"
+album2gphotos = "albumferry.photos:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6"]
@@ -19,7 +20,7 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-py-modules = ["album2phone", "album2gphotos"]
+packages = ["albumferry"]
 
 [tool.ruff]
 line-length = 110

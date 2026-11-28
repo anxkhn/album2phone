@@ -6,8 +6,8 @@ from typing import ClassVar
 
 import pytest
 
-import album2gphotos
-from album2gphotos import Google, Progress, mime, parse_batch
+import albumferry.photos as album2gphotos
+from albumferry.photos import Google, Progress, mime, parse_batch
 
 
 def test_mime():
@@ -150,7 +150,7 @@ def test_network_down():
     import socket
     import urllib.error
 
-    from album2gphotos import STOP_ERRORS, network_down
+    from albumferry.photos import STOP_ERRORS, network_down
 
     assert network_down(urllib.error.URLError(socket.gaierror(11001, "getaddrinfo failed")))
     assert network_down(ConnectionResetError())

@@ -1,9 +1,9 @@
 """Copy an iCloud shared album straight into Google Photos, without a phone.
 
-You sign in to Google once in your browser and to iCloud once in a Chrome
-window. Each original file streams from Apple's download link through this
-computer into the Google Photos Library API. No photo is written to disk; only
-a small progress file is kept so a stopped run resumes where it left off.
+By default this uploads through the Google Photos Android mobile API as a
+Pixel XL, storing originals without counting against your Google storage quota
+and without needing a Google Cloud project. Pass --library-api to use the
+official Google Photos Library API instead.
 """
 
 import argparse
@@ -25,7 +25,8 @@ import urllib.request
 import webbrowser
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
-from album2phone import (
+from albumferry import data_dir
+from albumferry.phone import (
     EXPIRED,
     FIELDS,
     JS_LIST_RECORDS,
@@ -40,15 +41,23 @@ from album2phone import (
     sync_playwright,
     wait_for_sign_in,
 )
+from albumferry.pixel import (
+    ALBUM_BATCH,
+    PixelPhotos,
+    load_credential,
+    resolve_credential,
+    save_credential,
+    sign_in_via_chrome,
+)
 
-HOME = os.path.expanduser("~/.album2phone/gphotos")
+HOME = os.path.join(data_dir(), "gphotos")
 # Upload, create albums, and add to albums this app created. Nothing else in the library.
 SCOPE = "https://www.googleapis.com/auth/photoslibrary.appendonly"
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 API = "https://photoslibrary.googleapis.com/v1"
 BATCH = 50  # most items mediaItems:batchCreate accepts in one call
-FLUSH_EVERY = 30  # seconds between batchCreate calls while uploads run
+FLUSH_EVERY = 30  # seconds between batch commits/album updates while uploads run
 RETRY_STATUS = {429, 500, 502, 503, 504}
 OFFLINE_WAIT = 15  # seconds between checks while the internet connection is down
 # Google errors that retrying other files won't fix: storage full, daily quota used up.
@@ -109,7 +118,7 @@ def load_client(path):
     if not os.path.exists(path):
         sys.exit(
             f"No Google OAuth client at {path}.\n"
-            "Create a Desktop app OAuth client (see README, 'Google Photos without a phone'),\n"
+            "Create a Desktop app OAuth client (see README, 'Official Library API'),\n"
             "download its JSON and save it there, or pass it with --client-secret."
         )
     with open(path) as fh:
@@ -155,6 +164,10 @@ class Progress:
 
 
 class Google:
+    """Official Google Photos Library API client (counts against account storage)."""
+
+    batch_size = BATCH
+
     def __init__(self, client_file, token_file):
         self.client_id, self.client_secret = load_client(client_file)
         self.token_file = token_file
@@ -329,17 +342,104 @@ class Google:
             body["albumId"] = album_id
         return parse_batch(items, self.api("POST", "/mediaItems:batchCreate", body))
 
+    def ensure_album(self, progress, title, no_album):
+        if not no_album and not progress.album_id:
+            progress.album_id = self.api("POST", "/albums", {"album": {"title": title}})["id"]
+            progress.save()
+
+    def upload_one(self, f):
+        return self.upload(f), False
+
+    def flush_batch(self, chunk, progress, title, no_album):
+        return self.add(chunk, progress.album_id)
+
+
+class PixelBackend:
+    """Adapter around PixelPhotos for the shared upload loop."""
+
+    batch_size = ALBUM_BATCH
+
+    def __init__(self, client, *, force=False):
+        self.client = client
+        self.force = force
+
+    def ensure_album(self, progress, title, no_album):
+        # Mobile API creates albums together with the first batch of media keys.
+        pass
+
+    def upload_one(self, f):
+        return self.client.upload_from_icloud(f, force=self.force)
+
+    def flush_batch(self, chunk, progress, title, no_album):
+        if no_album:
+            return {f["path"]: None for f, _ in chunk}
+        keys = [media_key for _, media_key in chunk]
+        while True:
+            try:
+                if not progress.album_id:
+                    progress.album_id = self.client.create_album(title, keys)
+                else:
+                    self.client.add_to_album(progress.album_id, keys)
+                back_online()
+                return {f["path"]: None for f, _ in chunk}
+            except OSError as e:
+                if network_down(e):
+                    wait_offline()
+                    continue
+                raise RuntimeError(str(e)) from None
+
+
+def _load_pixel_backend(browser, args, cred_file):
+    raw = args.google_auth or os.environ.get("ALBUMFERRY_GOOGLE_AUTH")
+    if raw:
+        if raw == "-":
+            raw = sys.stdin.readline().strip()
+        email, cred = resolve_credential(raw)
+        client = PixelPhotos(cred, saver=args.storage_saver, use_quota=args.use_quota)
+        client.validate()
+        save_credential(cred_file, cred)
+        print(f"Signed in to Google Photos as {email} (Pixel XL mode).", flush=True)
+        return PixelBackend(client, force=args.force)
+
+    cred = load_credential(cred_file)
+    if cred:
+        client = PixelPhotos(cred, saver=args.storage_saver, use_quota=args.use_quota)
+        try:
+            client.bearer_token()
+            mode = "Pixel XL, free storage"
+            if args.use_quota:
+                mode = "quota mode"
+            elif args.storage_saver:
+                mode = "Storage Saver"
+            who = f" as {client.email}" if client.email else ""
+            print(f"Signed in to Google Photos{who} ({mode}).", flush=True)
+            return PixelBackend(client, force=args.force)
+        except RuntimeError as e:
+            print(f"Stored Google sign-in expired ({e}). Signing in again...", flush=True)
+
+    client = sign_in_via_chrome(browser, cred_file)
+    if args.storage_saver or args.use_quota:
+        client = PixelPhotos(client.credential, saver=args.storage_saver, use_quota=args.use_quota)
+    return PixelBackend(client, force=args.force)
+
 
 def run(args):
     token = album_token(args.album)
     link = f"https://photos.icloud.com/shared/album/{token}"
-    google = None if args.dry_run else Google(args.client_secret, os.path.join(HOME, "token.json"))
+    cred_file = args.cred_file or os.path.join(HOME, "pixel.cred")
+    backend = None
+    if not args.dry_run and args.library_api:
+        backend = Google(args.client_secret, os.path.join(HOME, "token.json"))
+
     start_chrome(args, link)
     with sync_playwright() as pw:
         browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{args.port}")
+        if not args.dry_run and not args.library_api:
+            backend = _load_pixel_backend(browser, args, cred_file)
         album = wait_for_sign_in(browser, link, token)
         title = args.title or album["title"]
-        progress = Progress(os.path.join(HOME, "albums", token + ".json"))
+        prog_name = f"{token}.library.json" if args.library_api else f"{token}.json"
+        progress = Progress(os.path.join(HOME, "albums", prog_name))
         target = "your Google Photos library" if args.no_album else f'Google Photos album "{title}"'
 
         chrome = {"browser": browser}
@@ -368,6 +468,7 @@ def run(args):
             """Upload one pass of files. Returns the paths that failed."""
             done_n, done_b = len(files) - len(todo), total - sum(f["size"] for f in todo)
             start_b, t0, failed, pending = done_b, time.time(), [], []
+            skipped_remote = 0
             # Workers read the newest link and deadline, so a refresh reaches queued files.
             links = {f["path"]: f["url"] for f in files}
             state = {"deadline": links_deadline(files), "flushed": time.time()}
@@ -376,28 +477,29 @@ def run(args):
                 tries = 0
                 while True:
                     if time.time() > state["deadline"]:
-                        return EXPIRED, None
+                        return EXPIRED, None, False
                     try:
-                        upload_token = google.upload({**f, "url": links[f["path"]]})
+                        item_ref, was_existing = backend.upload_one({**f, "url": links[f["path"]]})
                         back_online()
-                        return None, upload_token
+                        return None, item_ref, was_existing
                     except (RuntimeError, OSError) as e:
                         if network_down(e):
                             wait_offline()  # doesn't count as a try
                             continue
                         tries += 1
                         if tries == 3 or STOP_ERRORS.search(str(e)):
-                            return str(e)[:200], None
+                            return str(e)[:200], None, False
                     time.sleep(5)
 
             def flush():
-                """Add finished uploads to Google Photos, at most BATCH per call."""
+                """Commit uploaded items or add them to the album."""
                 state["flushed"] = time.time()
+                batch_size = backend.batch_size
                 while pending:
-                    chunk = pending[:BATCH]
-                    del pending[:BATCH]
+                    chunk = pending[:batch_size]
+                    del pending[:batch_size]
                     try:
-                        results = google.add(chunk, progress.album_id)
+                        results = backend.flush_batch(chunk, progress, title, args.no_album)
                     except RuntimeError as e:
                         results = {f["path"]: str(e)[:200] for f, _ in chunk}
                     stop = None
@@ -415,8 +517,8 @@ def run(args):
                         raise StopUploading(stop)
 
             def collect(fut, f):
-                nonlocal done_n, done_b
-                err, upload_token = fut.result()
+                nonlocal done_n, done_b, skipped_remote
+                err, item_ref, was_existing = fut.result()
                 if err is EXPIRED:
                     return  # retried next round with fresh links
                 if err:
@@ -425,13 +527,16 @@ def run(args):
                     if STOP_ERRORS.search(err) and not state.get("stopping"):
                         raise StopUploading(err)
                     return
-                pending.append((f, upload_token))
+                if was_existing:
+                    skipped_remote += 1
+                pending.append((f, item_ref))
                 done_n, done_b = done_n + 1, done_b + f["size"]
                 rate = (done_b - start_b) / max(time.time() - t0, 1)
                 eta = (total - done_b) / rate if rate else 0
+                extra = f"  ({skipped_remote} already in library)" if skipped_remote else ""
                 print(
                     f"\r{done_n}/{len(files)} files  {human(done_b)} / {human(total)}  "
-                    f"{rate / 1e6:.1f} MB/s  ETA {int(eta // 3600)}h {int(eta % 3600 // 60):02d}m ",
+                    f"{rate / 1e6:.1f} MB/s  ETA {int(eta // 3600)}h {int(eta % 3600 // 60):02d}m{extra} ",
                     end="",
                     flush=True,
                 )
@@ -443,7 +548,7 @@ def run(args):
                         finished, _ = wait(jobs, timeout=2, return_when=FIRST_COMPLETED)
                         for fut in finished:
                             collect(fut, jobs.pop(fut))
-                        if len(pending) >= BATCH or (
+                        if len(pending) >= backend.batch_size or (
                             pending and time.time() - state["flushed"] > FLUSH_EVERY
                         ):
                             flush()
@@ -512,9 +617,7 @@ def run(args):
                     return 0
                 todo = capped
             scope = [f for f in files if f["path"] in progress.done] + todo
-            if not args.no_album and not progress.album_id:
-                progress.album_id = google.api("POST", "/albums", {"album": {"title": title}})["id"]
-                progress.save()
+            backend.ensure_album(progress, title, args.no_album)
 
             try:
                 failed = upload_round(scope, todo, sum(f["size"] for f in scope))
@@ -531,34 +634,67 @@ def run(args):
             failed_last = failed
 
 
-def main():
-    p = argparse.ArgumentParser(prog="album2gphotos", description=__doc__.splitlines()[0])
+def add_args(p):
     p.add_argument("album", help="shared album link, e.g. https://photos.icloud.com/shared/album/<id>")
-    p.add_argument(
-        "--client-secret",
-        default=os.path.join(HOME, "client_secret.json"),
-        help="Google OAuth Desktop client JSON (default: ~/.album2phone/gphotos/client_secret.json)",
-    )
     p.add_argument("--title", help="Google Photos album name (default: the iCloud album's name)")
     p.add_argument("--no-album", action="store_true", help="add to the library only, not to an album")
     p.add_argument("--workers", type=int, default=4, help="parallel uploads (default: 4)")
     p.add_argument("--live", action="store_true", help="also upload Live Photo motion clips as videos")
     p.add_argument("--keep-duplicates", action="store_true", help="upload repeated uploads too")
     p.add_argument(
+        "--force",
+        action="store_true",
+        help="upload even if a file with the same SHA-1 already exists in Google Photos (Pixel XL mode)",
+    )
+    p.add_argument(
         "--max-gb",
         type=float,
         help="stop once this album's uploads reach this many GB, oldest photos first (default: no limit)",
     )
     p.add_argument("--dry-run", action="store_true", help="list what would upload, then stop")
+    p.add_argument(
+        "--google-auth",
+        help="Embedded Setup oauth_token cookie or androidId=... credential string (pass '-' for stdin)",
+    )
+    p.add_argument(
+        "--cred-file",
+        default=os.path.join(HOME, "pixel.cred"),
+        help="where to store the Pixel XL Google Photos credential (default: ~/.albumferry/gphotos/pixel.cred)",
+    )
+    p.add_argument(
+        "--storage-saver",
+        action="store_true",
+        help="upload in Storage Saver quality instead of Original (Pixel XL mode)",
+    )
+    p.add_argument(
+        "--use-quota",
+        action="store_true",
+        help="identify as a Pixel 8 so uploads count against Google storage quota",
+    )
+    p.add_argument(
+        "--library-api",
+        action="store_true",
+        help="use the official Google Photos Library API instead of Pixel XL mode (counts against storage)",
+    )
+    p.add_argument(
+        "--client-secret",
+        default=os.path.join(HOME, "client_secret.json"),
+        help="Google OAuth Desktop client JSON for --library-api (default: ~/.albumferry/gphotos/client_secret.json)",
+    )
     p.add_argument("--port", type=int, default=9333, help="Chrome remote debugging port (default: 9333)")
     p.add_argument(
         "--profile",
-        default=os.path.expanduser("~/.album2phone/chrome"),
-        help="Chrome profile that keeps your iCloud sign-in (default: ~/.album2phone/chrome)",
+        default=os.path.join(data_dir(), "chrome"),
+        help="Chrome profile that keeps your iCloud sign-in (default: ~/.albumferry/chrome)",
     )
     p.add_argument("--chrome", help="path to Chrome or Chromium if it is not found automatically")
+    return p
+
+
+def main(argv=None):
+    p = add_args(argparse.ArgumentParser(prog="albumferry photos", description=__doc__.splitlines()[0]))
     try:
-        sys.exit(run(p.parse_args()))
+        sys.exit(run(p.parse_args(argv)))
     except KeyboardInterrupt:
         sys.exit("\nStopped. Run the same command again to resume.")
 

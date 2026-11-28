@@ -22,6 +22,8 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
+from albumferry import data_dir
+
 CHROME_PATHS = [
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
@@ -202,7 +204,7 @@ class Phone:
         # shortcut: needs curl on the phone (Android ships it in recent releases);
         # add an adb push fallback if older phones turn up.
         if self.sh("command -v curl").returncode != 0:
-            sys.exit("This phone has no curl. album2phone needs a phone with /system/bin/curl.")
+            sys.exit("This phone has no curl. AlbumFerry needs a phone with /system/bin/curl.")
         q = shlex.quote(dest)
         if self.sh(f"mkdir -p {q} {shlex.quote(dest + '/' + LIVE_FOLDER)}").returncode != 0:
             sys.exit(f"Cannot create {dest} on the phone.")
@@ -367,8 +369,7 @@ def run(args):
             failed_last = failed
 
 
-def main():
-    p = argparse.ArgumentParser(prog="album2phone", description=__doc__.splitlines()[0])
+def add_args(p):
     p.add_argument("album", help="shared album link, e.g. https://photos.icloud.com/shared/album/<id>")
     p.add_argument("--serial", help="ADB serial of the phone (default: the only connected device)")
     p.add_argument("--dest", help='folder on the phone (default: "/sdcard/DCIM/<album name>")')
@@ -379,12 +380,17 @@ def main():
     p.add_argument("--port", type=int, default=9333, help="Chrome remote debugging port (default: 9333)")
     p.add_argument(
         "--profile",
-        default=os.path.expanduser("~/.album2phone/chrome"),
-        help="Chrome profile that keeps your iCloud sign-in (default: ~/.album2phone/chrome)",
+        default=os.path.join(data_dir(), "chrome"),
+        help="Chrome profile that keeps your iCloud sign-in (default: ~/.albumferry/chrome)",
     )
     p.add_argument("--chrome", help="path to Chrome or Chromium if it is not found automatically")
+    return p
+
+
+def main(argv=None):
+    p = add_args(argparse.ArgumentParser(prog="albumferry phone", description=__doc__.splitlines()[0]))
     try:
-        sys.exit(run(p.parse_args()))
+        sys.exit(run(p.parse_args(argv)))
     except KeyboardInterrupt:
         sys.exit("\nStopped. Run the same command again to resume.")
 
