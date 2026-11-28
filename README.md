@@ -1,6 +1,6 @@
 # album2phone
 
-Download an iCloud shared album onto an Android phone in original quality, with one command.
+Download an iCloud shared album onto an Android phone in original quality, with one command. No phone? [`album2gphotos`](#google-photos-without-a-phone) sends it straight to Google Photos.
 
 Signing in happens once, in a Chrome window on your computer. After that the phone downloads every photo and video itself, straight from Apple, over its own connection. The computer never stores a file. It lists the album and tells the phone what to fetch over ADB.
 
@@ -91,6 +91,62 @@ Google Photos only backs up the Camera folder by default. Open **Google Photos >
 > [!TIP]
 > Original Pixel and Pixel XL phones back up photos and videos in Original quality for free. To use that, run the tool with the Pixel connected, so the upload happens from the Pixel.
 
+## Google Photos without a phone
+
+`album2gphotos` copies the album straight into Google Photos. No phone or ADB is needed. Each original streams from Apple through your computer into the [Google Photos Library API](https://developers.google.com/photos/library/guides/overview), and no photo is saved to disk.
+
+```console
+$ uv run album2gphotos https://photos.icloud.com/shared/album/0aBcDeFgHiJkLmNoPqRsTuV_w
+Sign in to Google in your browser. If it does not open, visit: ...
+Signed in to Google.
+Sign in to iCloud in the Chrome window. Waiting...
+Summer Trip: 2390 files, 21.30 GB, 10 duplicates skipped -> Google Photos album "Summer Trip"
+812/2390 files  7.02 GB / 21.30 GB  6.3 MB/s  ETA 0h 37m
+```
+
+### One-time Google setup (about 5 minutes)
+
+Google only lets an app upload to your library if you register it, so you create your own free OAuth client:
+
+1. Open [console.cloud.google.com](https://console.cloud.google.com/) and create a project, for example `album2gphotos`.
+2. Go to **APIs & Services > Library**, search for **Photos Library API** and click **Enable**.
+3. Go to **APIs & Services > OAuth consent screen** (called **Google Auth Platform** in newer consoles) and click **Get started**:
+   - App name: `album2gphotos`, support email: your Gmail.
+   - Audience: **External**.
+   - Contact email: your Gmail. Accept the policy and click **Create**.
+4. Under **Audience > Test users**, click **Add users** and add the Gmail address whose Google Photos should receive the album.
+5. Under **Clients** (or **Credentials > Create credentials > OAuth client ID**), create a client of type **Desktop app**, then **Download JSON**.
+6. Save that file as `~/.album2phone/gphotos/client_secret.json`. On Windows that's `C:\Users\<you>\.album2phone\gphotos\client_secret.json`. Or pass any path with `--client-secret`.
+
+On the first run your browser opens a Google sign-in. Google shows **"Google hasn't verified this app"**. That's expected, because it's your own app in testing. Click **Continue** and allow **"Add to your Google Photos library"**.
+
+The app only asks for the `photoslibrary.appendonly` permission. It can upload and create albums. It can't read, change or delete anything already in your library.
+
+### Use
+
+```sh
+uv run album2gphotos "<shared album link>" --dry-run   # count and size only
+uv run album2gphotos "<shared album link>"
+```
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `--client-secret` | `~/.album2phone/gphotos/client_secret.json` | The Desktop app OAuth client JSON. |
+| `--title` | iCloud album name | Name of the Google Photos album to create. |
+| `--no-album` | off | Add to the library only, without an album. |
+| `--live` | off | Also upload Live Photo motion clips. They show up as separate short videos. |
+| `--workers` | `4` | Uploads running at once. |
+| `--keep-duplicates`, `--dry-run`, `--port`, `--profile`, `--chrome` | | Same as `album2phone`. |
+
+### Good to know
+
+- **Storage.** API uploads are stored in Original quality and count against your Google storage. Check you have room, since `--dry-run` prints the total size.
+- **Bandwidth.** Every byte goes down from iCloud and back up to Google through your computer's connection.
+- **Resuming.** Finished files are recorded in `~/.album2phone/gphotos/albums/<album id>.json`. Run the same command again to continue, and it reuses the same Google album. Delete that file to start over.
+- **Stopping.** On Ctrl+C the uploads already running finish and get added before the tool exits.
+- **Dates.** Google Photos sorts by the capture date stored inside each file, which the iPhone originals carry.
+- **Sign-in lifetime.** While your OAuth app is in **Testing**, Google expires the sign-in after 7 days. The tool notices and opens the Google sign-in again. Delete `~/.album2phone/gphotos/token.json` to sign out. You can also revoke access at [myaccount.google.com/permissions](https://myaccount.google.com/permissions).
+
 ## Duplicates
 
 A file counts as a duplicate when it has the same file name and dimensions as one already kept, and either:
@@ -136,7 +192,7 @@ uv run pytest
 uv run ruff check . && uv run ruff format --check .
 ```
 
-Everything lives in [`album2phone.py`](album2phone.py). The `plan()` function turns iCloud records into the download list and is covered by [`test_album2phone.py`](test_album2phone.py).
+Everything lives in [`album2phone.py`](album2phone.py), plus [`album2gphotos.py`](album2gphotos.py) for the Google Photos uploader. The `plan()` function turns iCloud records into the download list and is covered by [`test_album2phone.py`](test_album2phone.py).
 
 ## Limits
 

@@ -51,13 +51,25 @@ LIVE_FOLDER = "Live Photo clips"
 EXPIRED = "expired"
 
 # Runs inside the signed-in iCloud tab, so the browser's own cookies are used.
+# A full iCloud.com sign-in has a dsid; signing in on the shared album page alone gives a lighter
+# "oon" session, which reads the album through sharing_url_key instead.
 JS_OPEN_ALBUM = """async (token) => {
   const v = await (await fetch("https://setup.icloud.com/setup/ws/1/validate",
     {method: "POST", credentials: "include", body: "null"})).json();
-  if (!v.dsInfo) return null;
-  const base = v.webservices.ckdatabasews.url + "/database/1/com.apple.photos.cloud/production/";
-  const q = "?remapEnums=true&dsid=" + v.dsInfo.dsid;
-  const res = await (await fetch(base + "public/records/accept" + q, {method: "POST",
+  let base = "https://ckdatabasews.icloud.com/database/1/com.apple.photos.cloud/production/";
+  let q, join;
+  if (v.dsInfo) {
+    base = v.webservices.ckdatabasews.url + "/database/1/com.apple.photos.cloud/production/";
+    q = "?remapEnums=true&dsid=" + v.dsInfo.dsid;
+    join = "accept";
+  } else {
+    const o = await fetch("https://setup.icloud.com/setup/ws/1/oon/validate",
+      {method: "POST", credentials: "include", body: "{}"});
+    if (!o.ok || !(await o.json()).verifiedHandle) return null;
+    q = "?remapEnums=true&sharing_url_key=" + encodeURIComponent(token);
+    join = "resolve";
+  }
+  const res = await (await fetch(base + "public/records/" + join + q, {method: "POST",
     credentials: "include", headers: {"Content-Type": "text/plain"},
     body: JSON.stringify({shortGUIDs: [{value: token}]})})).json();
   const r = res.results[0];
